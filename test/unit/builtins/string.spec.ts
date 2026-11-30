@@ -72,6 +72,15 @@ describe.each(["replace", "replaceAll"])("string.%s", method => {
         { inp: "hello %test", searchValue: "%test", replaceValue: "world" },
         { inp: "hello test.", searchValue: ".", replaceValue: "$" },
         { inp: "aaa", searchValue: "a", replaceValue: "b" },
+        { inp: "hello test", searchValue: "test", replaceValue: "[$&]" },
+        { inp: "hello test", searchValue: "test", replaceValue: "$$" },
+        { inp: "hello test", searchValue: "test", replaceValue: "$$&" },
+        { inp: "hello test", searchValue: "test", replaceValue: "<$`>" },
+        { inp: "hello test", searchValue: "hello", replaceValue: "<$'>" },
+        { inp: "hello test", searchValue: "test", replaceValue: "$0 $1 $<name> $" },
+        { inp: "hello test", searchValue: "", replaceValue: "[$&|$`|$']" },
+        { inp: "aaa", searchValue: "a", replaceValue: "<$`|$'>" },
+        { inp: "a%b", searchValue: "%", replaceValue: "$&$&" },
     ];
 
     test.each(testCases)("string replacer %p", ({ inp, searchValue, replaceValue }) => {
@@ -134,6 +143,13 @@ test.each([
     { inp: "00100", searchValue: "1", offset: -1 },
     { inp: "00100", searchValue: "1", offset: -2 },
     { inp: "01010", searchValue: "1", offset: -3 },
+    { inp: "hello test", searchValue: "", offset: 10 },
+    { inp: "hello test", searchValue: "", offset: 20 },
+    { inp: "hello test", searchValue: "", offset: Infinity },
+    { inp: "hello test", searchValue: "t", offset: Infinity },
+    { inp: "hello test", searchValue: "t", offset: -Infinity },
+    { inp: "hello test", searchValue: "h", offset: NaN },
+    { inp: "hello test", searchValue: "t", offset: 3.5 },
 ])("string.indexOf with offset (%p)", ({ inp, searchValue, offset }) => {
     util.testExpressionTemplate`${inp}.indexOf(${searchValue}, ${offset})`.expectToMatchJsResult();
 });
@@ -186,6 +202,17 @@ test.each(stringPartCases)("string.substr (%p)", ({ inp, args }) => {
 });
 
 test.each([
+    { inp: "0123456789", args: [-3, 2] },
+    { inp: "0123456789", args: [-3, 10] },
+    { inp: "0123456789", args: [-1, 1] },
+    { inp: "0123456789", args: [-20, 2] },
+    { inp: "0123456789", args: [-20, 15] },
+    { inp: "0123456789", args: [-Infinity, 2] },
+])("string.substr with negative start and length (%p)", ({ inp, args }) => {
+    util.testExpression`"${inp}".substr(${util.formatCode(...args)})`.expectToMatchJsResult();
+});
+
+test.each([
     { inp: "hello test", start: 1, ignored: 0 },
     { inp: "hello test", start: 3, ignored: 0, end: 2 },
 ])("string.substr with expression (%p)", ({ inp, start, ignored, end }) => {
@@ -217,6 +244,22 @@ test.each([
     { inp: "hello test", separator: "hello test" },
 ])("string.split (%p)", ({ inp, separator }) => {
     util.testExpressionTemplate`${inp}.split(${separator})`.expectToMatchJsResult();
+});
+
+test.each([
+    { inp: "hello test", separator: "", limit: 0 },
+    { inp: "hello test", separator: "", limit: 3 },
+    { inp: "hello test", separator: "", limit: 20 },
+    { inp: "hello test", separator: "", limit: -1 },
+    { inp: "hello test", separator: "l", limit: 2 },
+    { inp: "hello test", separator: "l", limit: 2.5 },
+    { inp: "hello test", separator: "l", limit: -1 },
+    { inp: "hello test", separator: "l", limit: -4294967295 },
+    { inp: "hello test", separator: "l", limit: 4294967298 },
+    { inp: "hello test", separator: "l", limit: NaN },
+    { inp: "hello test", separator: "l", limit: Infinity },
+])("string.split with limit (%p)", ({ inp, separator, limit }) => {
+    util.testExpressionTemplate`${inp}.split(${separator}, ${limit})`.expectToMatchJsResult();
 });
 
 test("string.split inline", () => {
@@ -285,6 +328,12 @@ test.each<{ inp: string; args: Parameters<string["endsWith"]> }>([
     { inp: "hello TEST", args: ["test"] },
     { inp: "hello test", args: ["hello"] },
     { inp: "hello test", args: ["hello", 5] },
+    { inp: "hello test", args: ["t", -1] },
+    { inp: "hello test", args: ["", -1] },
+    { inp: "hello test", args: ["", -Infinity] },
+    { inp: "hello test", args: ["t", NaN] },
+    { inp: "hello test", args: ["", NaN] },
+    { inp: "hello test", args: ["test", Infinity] },
 ])("string.endsWith (%p)", ({ inp, args }) => {
     util.testExpression`"${inp}".endsWith(${util.formatCode(...args)})`.expectToMatchJsResult();
 });
@@ -297,6 +346,13 @@ test.each<{ inp: string; args: Parameters<string["includes"]> }>([
     { inp: "HELLO TEST", args: ["hello"] },
     { inp: "hello test", args: ["hello", 5] },
     { inp: "hello test", args: ["test", 6] },
+    { inp: "hello test", args: ["hello", -1] },
+    { inp: "hello test", args: ["hello", -5] },
+    { inp: "hello test", args: ["hello", -Infinity] },
+    { inp: "hello test", args: ["hello", NaN] },
+    { inp: "hello test", args: ["", 20] },
+    { inp: "hello test", args: ["", Infinity] },
+    { inp: "hello test", args: ["t", 20] },
 ])("string.includes (%p)", ({ inp, args }) => {
     util.testExpression`"${inp}".includes(${util.formatCode(...args)})`.expectToMatchJsResult();
 });
@@ -414,6 +470,13 @@ test.each(["string | undefined", "string | null", "null | string", "null | undef
     }
 );
 
+test("string.indexOf with undefined offset", () => {
+    util.testFunction`
+        const offset: number | undefined = undefined;
+        return "hello test".indexOf("t", offset);
+    `.expectToMatchJsResult();
+});
+
 // https://github.com/TypeScriptToLua/TypeScriptToLua/issues/1406
 test("string.indexOf without arguments (#1406)", () => {
     util.testExpression`"".indexOf()`.expectNoTranspileException();
@@ -422,4 +485,42 @@ test("string.indexOf without arguments (#1406)", () => {
 // https://github.com/TypeScriptToLua/TypeScriptToLua/issues/1406
 test("string.repeat without arguments (#1406)", () => {
     util.testExpression`"".repeat()`.expectNoTranspileException();
+});
+
+describe("string methods with fractional or infinite positions", () => {
+    const calls = [
+        'includes("t", p)',
+        'startsWith("l", p)',
+        'endsWith("l", p)',
+        "slice(p)",
+        "slice(1, p)",
+        "slice(-p)",
+        "charAt(p)",
+        "charCodeAt(p)",
+        "substring(p)",
+        "substring(1, p)",
+        "substr(p)",
+        "substr(-p)",
+        "substr(1, p)",
+    ];
+    const positions = [3.5, 2.9, -2.5, -0.5, Infinity, -Infinity, NaN];
+
+    test.each(calls.flatMap(call => positions.map(p => ({ call, p }))))("$call with p = $p", ({ call, p }) => {
+        util.testFunction`
+            const s: string = "hello test";
+            const p: number = ${util.formatCode(p)};
+            return s.${call};
+        `.expectToMatchJsResult();
+    });
+
+    test.each(["slice(1.5)", "slice(0, 4.5)", "charAt(1.5)", "charCodeAt(1.5)"])("literal %s", call => {
+        util.testExpression`"hello test".${call}`.expectToMatchJsResult();
+    });
+
+    test("slice to half of the length", () => {
+        util.testFunction`
+            const s = "hello";
+            return s.slice(0, s.length / 2);
+        `.expectToMatchJsResult();
+    });
 });

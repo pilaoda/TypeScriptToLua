@@ -5,9 +5,10 @@ import { FunctionVisitor, TransformationContext } from "../context";
 import { unsupportedForTarget, unsupportedForTargetButOverrideAvailable } from "../utils/diagnostics";
 import { createUnpackCall } from "../utils/lua-ast";
 import { transformLuaLibFunction } from "../utils/lualib";
-import { findScope, LoopContinued, Scope, ScopeType } from "../utils/scope";
+import { findTryScopesBefore, Scope, ScopeType } from "../utils/scope";
 import { isInAsyncFunction, isInGeneratorFunction } from "../utils/typescript";
 import { wrapInAsyncAwaiter } from "./async-await";
+import { createBreak, createContinue } from "./break-continue";
 import { transformScopeBlock } from "./block";
 import { transformIdentifier } from "./identifier";
 import { isInMultiReturnFunction } from "./language-extensions/multi";
@@ -79,24 +80,18 @@ const transformAsyncTry: FunctionVisitor<ts.TryStatement> = (statement, context)
     chainCalls.push(lua.createExpressionStatement(promiseAwait, statement));
 
     const hasReturn = tryScope.asyncTryHasReturn ?? catchScope?.asyncTryHasReturn;
-    const hasBreak = tryScope.tryHasBreak ?? catchScope?.tryHasBreak;
-    const hasContinue = tryScope.tryHasContinue ?? catchScope?.tryHasContinue;
+    const loopExit = createLoopExitChecks(context, tryScope, catchScope);
 
     // Build result in output order: flag declarations, awaiter, chain calls, post-checks
     const result: lua.Statement[] = [];
 
-    if (hasReturn || hasBreak || hasContinue !== undefined) {
-        const flagDecls: lua.Identifier[] = [];
-        if (hasReturn) {
-            flagDecls.push(lua.createIdentifier("____hasReturned"));
-            flagDecls.push(lua.createIdentifier("____returnValue"));
-        }
-        if (hasBreak) {
-            flagDecls.push(lua.createIdentifier("____hasBroken"));
-        }
-        if (hasContinue !== undefined) {
-            flagDecls.push(lua.createIdentifier("____hasContinued"));
-        }
+    const flagDecls: lua.Identifier[] = [];
+    if (hasReturn) {
+        flagDecls.push(lua.createIdentifier("____hasReturned"));
+        flagDecls.push(lua.createIdentifier("____returnValue"));
+    }
+    flagDecls.push(...loopExit.flags);
+    if (flagDecls.length > 0) {
         result.push(lua.createVariableDeclarationStatement(flagDecls));
     }
 
@@ -112,50 +107,7 @@ const transformAsyncTry: FunctionVisitor<ts.TryStatement> = (statement, context)
         );
     }
 
-    if (hasBreak) {
-        result.push(
-            lua.createIfStatement(
-                lua.createIdentifier("____hasBroken", statement),
-                lua.createBlock([lua.createBreakStatement(statement)], statement),
-                undefined,
-                statement
-            )
-        );
-    }
-
-    if (hasContinue !== undefined) {
-        const loopScope = findScope(context, ScopeType.Loop);
-        const label = `__continue${loopScope?.id ?? ""}`;
-
-        const continueStatements: lua.Statement[] = [];
-        switch (hasContinue) {
-            case LoopContinued.WithGoto:
-                continueStatements.push(lua.createGotoStatement(label, statement));
-                break;
-            case LoopContinued.WithContinue:
-                continueStatements.push(lua.createContinueStatement(statement));
-                break;
-            case LoopContinued.WithRepeatBreak:
-                continueStatements.push(
-                    lua.createAssignmentStatement(
-                        lua.createIdentifier(label, statement),
-                        lua.createBooleanLiteral(true),
-                        statement
-                    )
-                );
-                continueStatements.push(lua.createBreakStatement(statement));
-                break;
-        }
-
-        result.push(
-            lua.createIfStatement(
-                lua.createIdentifier("____hasContinued", statement),
-                lua.createBlock(continueStatements, statement),
-                undefined,
-                statement
-            )
-        );
-    }
+    result.push(...loopExit.checks);
 
     return result;
 };
@@ -165,9 +117,7 @@ export const transformTryStatement: FunctionVisitor<ts.TryStatement> = (statemen
         return transformAsyncTry(statement, context);
     }
 
-    const tsTryBlock = statement.tryBlock;
-    const tsCatchClause = statement.catchClause;
-    const [tryBlock, tryScope] = transformScopeBlock(context, tsTryBlock, ScopeType.Try);
+    const [tryBlock, tryScope] = transformScopeBlock(context, statement.tryBlock, ScopeType.Try);
 
     if (
         (context.options.luaTarget === LuaTarget.Lua50 || context.options.luaTarget === LuaTarget.Lua51) &&
@@ -179,193 +129,144 @@ export const transformTryStatement: FunctionVisitor<ts.TryStatement> = (statemen
         return tryBlock.statements;
     }
 
-    const trySuccessIdentifier = lua.createIdentifier("____trySuccess", tsTryBlock);
-    const catchSuccessIdentifier = lua.createIdentifier("____catchSuccess", tsCatchClause);
-    const hasReturnOrErrorIdentifier = lua.createIdentifier("____hasReturnOrError", tsTryBlock);
-    const returnValueIdentifier = lua.createIdentifier("____returnValue", tsTryBlock);
+    const tryResultIdentifier = lua.createIdentifier("____try");
+    const returnValueIdentifier = lua.createIdentifier("____returnValue");
+    const rethrowIdentifier = lua.createIdentifier("____rethrow");
 
     const result: lua.Statement[] = [];
 
-    // pcall(function() ... end)
-    const tryPCall = lua.createIdentifier("pcall", tsTryBlock);
-    const tryCall = lua.createCallExpression(tryPCall, [lua.createFunctionExpression(tryBlock)], tsTryBlock);
-    // ____trySuccess, ____hasReturnOrError, ____returnValue
-    const tryReturnIdentifiers = [trySuccessIdentifier, hasReturnOrErrorIdentifier, returnValueIdentifier];
-    result.push(lua.createVariableDeclarationStatement(tryReturnIdentifiers, tryCall, tsTryBlock));
+    const catchClause =
+        statement.catchClause && statement.catchClause.block.statements.length > 0 ? statement.catchClause : undefined;
+    const [catchFunction, catchScope] = catchClause ? transformCatchClause(context, catchClause) : [];
 
-    const hasCatch = tsCatchClause && tsCatchClause.block.statements.length > 0;
-    let catchScope: Scope | undefined;
-    if (hasCatch) {
-        // local ____catchSuccess
-        result.push(lua.createVariableDeclarationStatement(catchSuccessIdentifier, undefined, tsCatchClause));
+    // A break or continue inside the try or catch block sets a flag, checked after the try statement
+    const loopExit = createLoopExitChecks(context, tryScope, catchScope);
+    if (loopExit.flags.length > 0) {
+        result.push(lua.createVariableDeclarationStatement(loopExit.flags));
+    }
 
-        const [catchFunction, cScope] = transformCatchClause(context, tsCatchClause);
-        catchScope = cScope;
+    const returnedIdentifier = lua.createIdentifier("____hasReturned");
+    let returnCondition: lua.Expression | undefined;
 
-        const catchIdentifier = lua.createIdentifier("____catch", tsCatchClause);
-        result.push(lua.createVariableDeclarationStatement(catchIdentifier, catchFunction, tsCatchClause));
+    const pCall = lua.createIdentifier("pcall");
+    const tryCall = lua.createCallExpression(pCall, [lua.createFunctionExpression(tryBlock)]);
 
-        // pcall(____catch, ____hasReturnOrError)
-        const catchPCall = lua.createIdentifier("pcall", tsCatchClause);
+    if (catchClause && catchFunction && catchScope) {
+        // try with catch
+        const catchIdentifier = lua.createIdentifier("____catch");
+        result.push(lua.createVariableDeclarationStatement(catchIdentifier, catchFunction));
+
+        const hasReturn = tryScope.functionReturned ?? catchScope.functionReturned;
+
+        const tryReturnIdentifiers = [tryResultIdentifier]; // ____try
+        if (hasReturn || catchClause.variableDeclaration) {
+            tryReturnIdentifiers.push(returnedIdentifier); // ____returned
+            if (hasReturn) {
+                tryReturnIdentifiers.push(returnValueIdentifier); // ____returnValue
+                returnCondition = lua.cloneIdentifier(returnedIdentifier);
+            }
+        }
+        result.push(lua.createVariableDeclarationStatement(tryReturnIdentifiers, tryCall));
+        if (statement.finallyBlock) {
+            result.push(lua.createVariableDeclarationStatement(rethrowIdentifier));
+        }
+
         const catchCall = lua.createCallExpression(
-            catchPCall,
-            [catchIdentifier, lua.cloneIdentifier(hasReturnOrErrorIdentifier, tsCatchClause)],
-            tsTryBlock
+            catchIdentifier,
+            catchClause.variableDeclaration ? [lua.cloneIdentifier(returnedIdentifier)] : []
+        );
+        const catchCallStatement = hasReturn
+            ? lua.createAssignmentStatement(
+                  [lua.cloneIdentifier(returnedIdentifier), lua.cloneIdentifier(returnValueIdentifier)],
+                  catchCall
+              )
+            : lua.createExpressionStatement(catchCall);
+
+        const catchCallFunction = lua.createFunctionExpression(lua.createBlock([catchCallStatement]));
+
+        const tryCatchCall = lua.createCallExpression(pCall, [catchCallFunction]);
+
+        const tryCatchCallStatement = lua.createAssignmentStatement(
+            [lua.cloneIdentifier(tryResultIdentifier), lua.cloneIdentifier(rethrowIdentifier)],
+            tryCatchCall
         );
 
-        // ____catchSuccess, ____hasReturnOrError, ____returnValue
-        //     = pcall(____catch, ____hasReturnOrError)
-        const catchAssign = lua.createAssignmentStatement(
-            [
-                lua.cloneIdentifier(catchSuccessIdentifier, tsCatchClause),
-                lua.cloneIdentifier(hasReturnOrErrorIdentifier, tsCatchClause),
-                lua.cloneIdentifier(returnValueIdentifier, tsCatchClause),
-            ],
-            catchCall,
-            tsCatchClause
-        );
-
-        // if not ____trySuccess then
-        //     ____catchSuccess, ____hasReturnOrError, ____returnValue
-        //         = pcall(____catch, ____hasReturnOrError)
-        // end
-        const notTryCondition = lua.createUnaryExpression(trySuccessIdentifier, lua.SyntaxKind.NotOperator, tsTryBlock);
+        const notTryCondition = lua.createUnaryExpression(tryResultIdentifier, lua.SyntaxKind.NotOperator);
         result.push(
-            lua.createIfStatement(notTryCondition, lua.createBlock([catchAssign], tsCatchClause), undefined, tsTryBlock)
+            lua.createIfStatement(
+                notTryCondition,
+                lua.createBlock(statement.finallyBlock ? [tryCatchCallStatement] : [catchCallStatement])
+            )
         );
+    } else if (tryScope.functionReturned) {
+        // try with return, but no catch
+        // returnedIdentifier = lua.createIdentifier("____returned");
+        const returnedVariables = [tryResultIdentifier, returnedIdentifier, returnValueIdentifier];
+        result.push(lua.createVariableDeclarationStatement(returnedVariables, tryCall));
+
+        // change return condition from '____returned' to '____try and ____returned'
+        returnCondition = lua.createBinaryExpression(
+            lua.cloneIdentifier(tryResultIdentifier),
+            returnedIdentifier,
+            lua.SyntaxKind.AndOperator
+        );
+    } else if (statement.finallyBlock) {
+        // try without catch, but with finally — need to capture error for re-throw
+        const errorIdentifier = lua.createIdentifier("____error");
+        result.push(lua.createVariableDeclarationStatement([tryResultIdentifier, errorIdentifier], tryCall));
+    } else {
+        // try without return or catch
+        result.push(lua.createExpressionStatement(tryCall));
     }
 
     if (statement.finallyBlock && statement.finallyBlock.statements.length > 0) {
         result.push(...context.transformStatements(statement.finallyBlock));
     }
 
-    const trySuccessBlock = lua.createBlock(
-        [createReturnIfHasReturnOrError(context, statement, hasReturnOrErrorIdentifier, returnValueIdentifier)],
-        statement
-    );
-
-    // error(____hasReturnOrError, 0)
-    const rethrow = lua.createExpressionStatement(
-        lua.createCallExpression(
-            lua.createIdentifier("error"),
-            [lua.cloneIdentifier(hasReturnOrErrorIdentifier, statement), lua.createNumericLiteral(0)],
-            statement.catchClause ?? statement.tryBlock
-        ),
-        statement.tryBlock
-    );
-    const throwBlock = lua.createBlock([rethrow], statement);
-
-    let ifCatchSuccessStatement: lua.IfStatement | undefined;
-    if (hasCatch) {
-        const catchSuccessBlock = lua.createBlock(
-            [createReturnIfHasReturnOrError(context, statement, hasReturnOrErrorIdentifier, returnValueIdentifier)],
-            statement
+    // Re-throw error if try had a finally.
+    // On pcall failure the error is the second return value, which lands in
+    // ____hasReturned (when functionReturned) or ____error (otherwise).
+    if (statement.finallyBlock) {
+        const notTryCondition = lua.createUnaryExpression(
+            lua.cloneIdentifier(tryResultIdentifier),
+            lua.SyntaxKind.NotOperator
         );
 
-        ifCatchSuccessStatement = lua.createIfStatement(
-            lua.cloneIdentifier(catchSuccessIdentifier, statement),
-            catchSuccessBlock,
-            throwBlock,
-            statement
-        );
-    }
-
-    let elseBranch: lua.Block | lua.IfStatement | undefined;
-    if (hasCatch) {
-        // try {} catch(e) { ... }
-        // Non-empty catch: check catch success, otherwise re-throw
-        elseBranch = ifCatchSuccessStatement;
-    } else if (!tsCatchClause) {
-        // try {} finally {}
-        // No catch clause: re-throw uncaught error after finally
-        elseBranch = throwBlock;
-    } else {
-        // try {} catch(e) {}
-        // Empty catch block: error is intentionally swallowed
-    }
-
-    // if ____trySuccess then
-    //     if ____hasReturnOrError then
-    //         return ____returnValue
-    //     end
-    // elseif ____catchSuccess then
-    //     if ____hasReturnOrError then
-    //         return ____returnValue
-    //     end
-    // else
-    //     error(____hasReturnOrError, 0)
-    // end
-    const ifTrySuccessStatement = lua.createIfStatement(
-        lua.cloneIdentifier(trySuccessIdentifier, statement),
-        trySuccessBlock,
-        elseBranch,
-        statement
-    );
-    result.push(ifTrySuccessStatement);
-
-    // local ____hasBroken
-    // local ____hasContinued
-    const hasBreak = tryScope.tryHasBreak ?? catchScope?.tryHasBreak;
-    const hasContinue = tryScope.tryHasContinue ?? catchScope?.tryHasContinue;
-
-    if (hasBreak || hasContinue !== undefined) {
-        const flagDecls: lua.Identifier[] = [];
-        if (hasBreak) flagDecls.push(lua.createIdentifier("____hasBroken", statement));
-        if (hasContinue !== undefined) flagDecls.push(lua.createIdentifier("____hasContinued", statement));
-        result.unshift(lua.createVariableDeclarationStatement(flagDecls, undefined, statement));
-    }
-
-    // if ____hasBroken then
-    //     break
-    // end
-    if (hasBreak) {
-        result.push(
-            lua.createIfStatement(
-                lua.createIdentifier("____hasBroken", statement),
-                lua.createBlock([lua.createBreakStatement(statement)], statement),
-                undefined,
-                statement
-            )
-        );
-    }
-
-    // if ____hasContinued then
-    //     goto __continueN  (Lua 5.2+)
-    //     continue           (Luau)
-    //     __continueN = true; break  (Lua 5.0/5.1)
-    // end
-    if (hasContinue !== undefined) {
-        const loopScope = findScope(context, ScopeType.Loop);
-        const label = `__continue${loopScope?.id ?? ""}`;
-
-        const continueStatements: lua.Statement[] = [];
-        switch (hasContinue) {
-            case LoopContinued.WithGoto:
-                continueStatements.push(lua.createGotoStatement(label, statement));
-                break;
-            case LoopContinued.WithContinue:
-                continueStatements.push(lua.createContinueStatement(statement));
-                break;
-            case LoopContinued.WithRepeatBreak:
-                continueStatements.push(
-                    lua.createAssignmentStatement(
-                        lua.createIdentifier(label, statement),
-                        lua.createBooleanLiteral(true),
-                        statement
-                    )
-                );
-                continueStatements.push(lua.createBreakStatement(statement));
-                break;
+        if (!statement.catchClause) {
+            const errorIdentifier = tryScope.functionReturned
+                ? lua.cloneIdentifier(returnedIdentifier)
+                : lua.createIdentifier("____error");
+            const rethrow = lua.createExpressionStatement(
+                lua.createCallExpression(lua.createIdentifier("error"), [errorIdentifier, lua.createNumericLiteral(0)])
+            );
+            result.push(lua.createIfStatement(notTryCondition, lua.createBlock([rethrow])));
+        } else if (statement.catchClause.block.statements.length > 0) {
+            // Re-throw is possible only from non-empty blocks.
+            const rethrow = lua.createExpressionStatement(
+                lua.createCallExpression(lua.createIdentifier("error"), [
+                    rethrowIdentifier,
+                    lua.createNumericLiteral(0),
+                ])
+            );
+            result.push(lua.createIfStatement(notTryCondition, lua.createBlock([rethrow])));
         }
-        result.push(
-            lua.createIfStatement(
-                lua.createIdentifier("____hasContinued", statement),
-                lua.createBlock(continueStatements, statement),
-                undefined,
-                statement
-            )
-        );
     }
+
+    if (returnCondition && returnedIdentifier) {
+        const returnValues: lua.Expression[] = [];
+
+        if (isInMultiReturnFunction(context, statement)) {
+            returnValues.push(createUnpackCall(context, lua.cloneIdentifier(returnValueIdentifier)));
+        } else {
+            returnValues.push(lua.cloneIdentifier(returnValueIdentifier));
+        }
+
+        const returnStatement = createReturnStatement(context, returnValues, statement);
+        const ifReturnedStatement = lua.createIfStatement(returnCondition, lua.createBlock([returnStatement]));
+        result.push(ifReturnedStatement);
+    }
+
+    result.push(...loopExit.checks);
 
     return lua.createDoStatement(result, statement);
 };
@@ -384,6 +285,38 @@ export const transformThrowStatement: FunctionVisitor<ts.ThrowStatement> = (stat
     );
 };
 
+/**
+ * For a break or continue inside a try statement: the flags to declare before it, and the checks
+ * that break or continue after it. Only the outermost try statement inside the loop (or switch)
+ * declares a flag; a nested one shares it and returns from the enclosing try function instead.
+ */
+function createLoopExitChecks(
+    context: TransformationContext,
+    tryScope: Scope,
+    catchScope: Scope | undefined
+): { flags: lua.Identifier[]; checks: lua.Statement[] } {
+    const flags: lua.Identifier[] = [];
+    const checks: lua.Statement[] = [];
+
+    if (tryScope.tryHasBreak ?? catchScope?.tryHasBreak) {
+        if (findTryScopesBefore(context, ScopeType.Loop | ScopeType.Switch).length === 0) {
+            flags.push(lua.createIdentifier("____hasBroken"));
+        }
+        const exit = createBreak(context, undefined, true);
+        checks.push(lua.createIfStatement(lua.createIdentifier("____hasBroken"), lua.createBlock(exit)));
+    }
+
+    if ((tryScope.tryHasContinue ?? catchScope?.tryHasContinue) !== undefined) {
+        if (findTryScopesBefore(context, ScopeType.Loop).length === 0) {
+            flags.push(lua.createIdentifier("____hasContinued"));
+        }
+        const exit = createContinue(context, undefined, true);
+        checks.push(lua.createIfStatement(lua.createIdentifier("____hasContinued"), lua.createBlock(exit)));
+    }
+
+    return { flags, checks };
+}
+
 function transformCatchClause(
     context: TransformationContext,
     catchClause: ts.CatchClause
@@ -399,27 +332,4 @@ function transformCatchClause(
     );
 
     return [catchFunction, catchScope];
-}
-
-// if ____hasReturnOrError then
-//     return ____returnValue
-// end
-export function createReturnIfHasReturnOrError(
-    context: TransformationContext,
-    statement: ts.TryStatement,
-    hasReturnOrErrorIdentifier: lua.Identifier,
-    returnValueIdentifier: lua.Identifier
-): lua.IfStatement {
-    const returnValues: lua.Expression[] = [];
-    if (isInMultiReturnFunction(context, statement)) {
-        returnValues.push(createUnpackCall(context, lua.cloneIdentifier(returnValueIdentifier, statement)));
-    } else {
-        returnValues.push(lua.cloneIdentifier(returnValueIdentifier, statement));
-    }
-    return lua.createIfStatement(
-        lua.cloneIdentifier(hasReturnOrErrorIdentifier, statement),
-        lua.createBlock([createReturnStatement(context, returnValues, statement)], statement),
-        undefined,
-        statement
-    );
 }
